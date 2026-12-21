@@ -728,7 +728,7 @@ pod_json() {   # pod_json <name> <variant> : the confidential demo pod (blueprin
         env: [{name: "AWS_REGION", value: $region}, {name: "AWS_DEFAULT_REGION", value: $region}, {name: "SECRET_ID", value: $secret}, {name: "KMS_KEY_ARN", value: $key},
               {name: "EXPECTED_LENGTH", value: $len}, {name: "EXPECTED_SHA256", value: $sha}, {name: "DEMO_VARIANT", value: $variant}],
         securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}},
-        resources: {requests: {cpu: "1", memory: "1Gi"}}}]}
+        resources: {requests: {cpu: "1", memory: "1Gi"}, limits: {cpu: "1", memory: "1Gi"}}}]}
       + (if ($tol | length) > 0 then {tolerations: $tol} else {} end) + (if ($sel | length) > 0 then {nodeSelector: $sel} else {} end))}'
 }
 control_pod_json() {   # the same role, the same image, an ordinary pod (no runtime class): no attestation document
@@ -740,7 +740,7 @@ control_pod_json() {   # the same role, the same image, an ordinary pod (no runt
       containers: [{name: "main", image: $image, command: ["python", "/app/no_attestation.py"],
         env: [{name: "AWS_REGION", value: $region}, {name: "AWS_DEFAULT_REGION", value: $region}, {name: "SECRET_ID", value: $secret}, {name: "KMS_KEY_ARN", value: $key}],
         securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}},
-        resources: {requests: {cpu: "100m", memory: "256Mi"}}}]}
+        resources: {requests: {cpu: "100m", memory: "256Mi"}, limits: {cpu: "100m", memory: "256Mi"}}}]}
       + (if ($tol | length) > 0 then {tolerations: $tol} else {} end) + (if ($sel | length) > 0 then {nodeSelector: $sel} else {} end))}'
 }
 policy_fp() {   # fingerprint of everything the measurement depends on

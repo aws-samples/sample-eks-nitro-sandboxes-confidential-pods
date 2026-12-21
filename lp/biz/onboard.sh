@@ -191,7 +191,7 @@ POD=$(jq -n --arg name "$APP" --arg ns "$NS" --arg sa "$SA" --arg image "$IMAGE_
   spec: ({runtimeClassName: "confidential-sandbox", serviceAccountName: $sa, restartPolicy: $restart, hostname: $name, automountServiceAccountToken: false,
     enableServiceLinks: false, securityContext: {runAsUser: 65534, runAsGroup: 65534, runAsNonRoot: true, supplementalGroupsPolicy: "Strict", seccompProfile: {type: "RuntimeDefault"}},
     containers: [{name: "main", image: $image, env: $env, securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}},
-      resources: {requests: {cpu: $cpu, memory: $mem}}}]}
+      resources: {requests: {cpu: $cpu, memory: $mem}, limits: {cpu: $cpu, memory: $mem}}}]}
     + (if ($tol | length) > 0 then {tolerations: $tol} else {} end) + (if ($sel | length) > 0 then {nodeSelector: $sel} else {} end))}')
 pj=$(mktemp); printf '%s\n' "$POD" > "$pj"
 genpolicy_remote "$pj" "app-$APP"; rm -f "$pj"

@@ -72,5 +72,13 @@ Status: written by the authors for the security review; it is not a formal asses
   KMS returns a CMS envelope whose content is AES-256-CBC and whose key is wrapped with the ephemeral RSA key of the attestation document;
   the format is fixed by KMS, so the demo has to read it that way. The envelope arrives in the response of the same TLS call to KMS, and
   the private key exists only for the life of that decrypt.
+  trivy 0.77.0 config and Checkov 3.4.14 (Dockerfile and Kubernetes frameworks), on infra/demo/Dockerfile, infra/manifests/runtimeclasses.yaml and the
+       pods that lp/10-deploy.sh generates with jq (rendered with example values, because trivy does not read shell scripts): 0 findings from
+       trivy. The pods run as user 65534, drop all capabilities, forbid privilege escalation, use a read-only root file system and the
+       RuntimeDefault seccomp profile, and do not mount the service account token; the demo image has a USER line, a digest-pinned base image
+       and HEALTHCHECK NONE. CPU and memory limits equal the requests (the sandbox is sized from the requests, so the limits change nothing
+       inside it). Checkov still reports, for the two demo pods: no liveness probe, no readiness probe (the pods run once, restartPolicy
+       Never) and no NetworkPolicy (the sandbox has its own network stack; network isolation is a pod annotation). Checkov CKV_DOCKER_7
+       (base image tag) is skipped in the Dockerfile with its reason: the ARG default is pinned by digest, which Checkov does not resolve.
   ACAT External3PDownload (informational), infra/remote/fc-curl-wrapper.sh and tests/lp-firecracker-selftest.sh: the wrapper names the
   GitHub download URLs of the AWS isolation script in order to refuse them and serve a local file; nothing is downloaded from there.
