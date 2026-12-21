@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+"""Stub of kubectl for the offline self-tests. State under $LP_WORLD.k/. Env: KC_NO_RC, KC_NO_NS (missing), KC_CONTROL=norefusal|noanswer (outcomes)."""
+import sys, os, json, re, glob, datetime
+W = os.environ['LP_WORLD']; K = W + '.k'; os.makedirs(K, exist_ok=True)
+a = sys.argv[1:]
+open(W + '.kcalls', 'a').write(' '.join(a) + '\n')
+while a and a[0] in ('--kubeconfig', '--request-timeout'): a = a[2:] if a[0] == '--kubeconfig' else a[1:]
+a = [x for x in a if not x.startswith('--request-timeout')]
+def err(s, c=1): sys.stderr.write(s + '\n'); sys.exit(c)
+def arg(n): return a[a.index(n) + 1] if n in a else None
+cmd = a[0]
+# ---- JSON reads for lp/biz/node-health.sh (fixtures: $K/nodes.json, $K/namespaces.json, $K/ds-<name>.json, $K/rc-<name>.json; pods come from the applied pod-*.json)
+def _iso(secs_ago): return (datetime.datetime.utcnow() - datetime.timedelta(seconds=secs_ago)).strftime('%Y-%m-%dT%H:%M:%SZ')
+def _fixture(name, default):
+    f = f'{K}/{name}'
+    return json.load(open(f)) if os.path.exists(f) else default
+if cmd == 'get' and a[1] == '--raw':
+    if os.environ.get('KC_NO_API'): err('Unable to connect to the server: dial tcp: i/o timeout')
+    print('{"major":"1","minor":"36"}'); sys.exit(0)
+if cmd == 'get' and arg('-o') == 'json':
+    kind = a[1]
+    if kind == 'nodes':
+        print(json.dumps(_fixture('nodes.json', {'items': []}))); sys.exit(0)
+    if kind == 'namespaces':
+        print(json.dumps(_fixture('namespaces.json', {'items': [{'metadata': {'name': n}} for n in ('default', 'kube-system', os.environ.get('KC_NS', 'tst-demo'))]}))); sys.exit(0)
+    if kind == 'runtimeclass':
+        d = _fixture('rc-%s.json' % a[2], None)
+        if os.environ.get('KC_NO_RC'): err('Error from server (NotFound): runtimeclasses.node.k8s.io "%s" not found' % a[2])
+        if d is None: d = {'metadata': {'name': a[2]}, 'handler': a[2], 'overhead': {'podFixed': {'eks.amazonaws.com/nitro-sandbox': '1', 'memory': '256Mi'}}, 'scheduling': {'nodeSelector': {'eks.amazonaws.com/nitro-sandbox': 'true'}}}
+        print(json.dumps(d)); sys.exit(0)
+    if kind in ('daemonset', 'ds'):
+        print(json.dumps(_fixture('ds-%s.json' % a[2], {'status': {'desiredNumberScheduled': 1, 'numberReady': 1}}))); sys.exit(0)
+    if kind == 'pods':
+        ns = arg('-n') or 'default'; items = []
+        for f in sorted(glob.glob(f'{K}/pod-*.json')):
+            o = json.load(open(f))
+            if o.get('metadata', {}).get('namespace', 'default') != ns: continue
+            md = dict(o['metadata']); md.setdefault('creationTimestamp', _iso(300))
+            sp = dict(o['spec']); sp.setdefault('nodeName', 'sbx-node-1')
+            if sp.get('runtimeClassName') and 'overhead' not in sp: sp['overhead'] = {'eks.amazonaws.com/nitro-sandbox': '1'}
+            st = o.get('status') or {'phase': o.get('_phase', 'Running')}
+            items.append({'metadata': md, 'spec': sp, 'status': st})
+        print(json.dumps({'items': items})); sys.exit(0)
+if cmd == 'get' and a[1] == 'runtimeclass':
+    if os.environ.get('KC_NO_RC'): err('Error from server (NotFound): runtimeclasses.node.k8s.io "%s" not found' % a[2])
+    print('runtimeclass.node.k8s.io/' + a[2])
+elif cmd == 'get' and a[1] == 'namespace':
+    if os.environ.get('KC_NO_NS'): err('Error from server (NotFound): namespaces "%s" not found' % a[2])
+    print('namespace/' + a[2])
+elif cmd == 'get' and a[1] == 'namespaces': print('namespace/' + os.environ.get('KC_NS', 'x'))
+elif cmd == 'get' and a[1] == 'serviceaccount':
+    if not os.path.exists(f'{K}/sa-{arg("-n")}-{a[2]}'): err('Error from server (NotFound): serviceaccounts "%s" not found' % a[2])
+    print('serviceaccount/' + a[2])
+elif cmd == 'get' and a[1] == 'nodes': print('node1 20 True')
+elif cmd == 'get' and a[1] in ('pods', 'serviceaccounts'): pass
+elif cmd == 'get' and a[1] == 'pod':
+    f = f'{K}/pod-{a[2]}.json'
+    if not os.path.exists(f): sys.exit(0)
+    j = arg('-o') or ''
+    pod = json.load(open(f))
+    if 'phase' in j: print(pod['_phase'], end='')
+elif cmd == 'logs': 
+    f = f'{K}/pod-{a[1]}.json'
+    if os.path.exists(f): print(json.load(open(f))['_log'])
+elif cmd == 'delete':
+    for n in a[2:]:
+        if not n.startswith('-'):
+            try: os.remove(f'{K}/pod-{n}.json')
+            except OSError: pass
+elif cmd == 'create': print(sys.stdin.read() if '-f' in a and arg('-f') == '-' else '')
+elif cmd == 'auth': print('yes')
+elif cmd == 'apply':
+    doc = open(arg('-f')).read() if arg('-f') != '-' else sys.stdin.read()
+    try: obj = json.loads(doc)
+    except ValueError: obj = {'kind': 'Pod', 'metadata': {'name': 'app'}, 'spec': {'containers': [{'env': []}]}}   # onboard writes YAML when kubectl can convert it
+    if obj['kind'] == 'ServiceAccount': open(f'{K}/sa-{obj["metadata"]["namespace"]}-{obj["metadata"]["name"]}', 'w').write('1')
+    elif obj['kind'] == 'Pod':
+        n = obj['metadata']['name']; env = {e['name']: e['value'] for e in obj['spec']['containers'][0].get('env', [])}
+        if n == 'sbx-demo': obj['_phase'] = 'Succeeded'; obj['_log'] = 'attested-secret-ok bytes=%s sha256=%s' % (env.get('EXPECTED_LENGTH'), env.get('EXPECTED_SHA256'))
+        elif n == 'sbx-demo-changed': obj['_phase'] = 'Failed'; obj['_log'] = 'attested-secret-error: An error occurred (AccessDeniedException) when calling the Decrypt operation: ... explicit deny'
+        elif n == 'sbx-demo-control':
+            c = os.environ.get('KC_CONTROL', '')
+            obj['_phase'] = 'Failed'
+            obj['_log'] = {'norefusal': 'secret: read 220 bytes of ciphertext\nresult: decrypted', 'noanswer': 'result: no decision'}.get(c, 'secret: read 220 bytes of ciphertext\nresult: refused\nAn error occurred (AccessDeniedException) when calling the Decrypt operation')
+        else: obj['_phase'] = 'Running'; obj['_log'] = 'app started'
+        json.dump(obj, open(f'{K}/pod-{n}.json', 'w'))
+else: err('stub kubectl: unsupported: ' + ' '.join(a), 255)

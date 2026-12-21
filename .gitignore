@@ -1,0 +1,12 @@
+.state/
+config.env
+lp/lp.env
+lp/out/
+tests/out/
+lp/vendor/*.tgz
+lp/vendor/*.sha256.txt
+lp/policy/rendered/
+__pycache__/
+.pytest_cache/
+*.pyc
+.DS_Store

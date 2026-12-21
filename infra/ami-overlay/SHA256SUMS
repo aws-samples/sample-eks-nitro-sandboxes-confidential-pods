@@ -1,0 +1,8 @@
+e1d97a3986eabf277a0778906f758673020e9ffa41db86542a94390c45c7caff  ./helpers/aws-clients.sh
+54037e0845bf73b5c1ae81417bc6f6987efc7fd56c1189eec155179f518f8359  ./install-pod-isolation.sh
+f29ee0e04673d6c21500fc9fbf2a07ae21c918c8d183b826a7830632c36c1db7  ./pod-isolation/10-pod-isolation.yaml
+7eed33ec6f658604005c10589fcc1ffe09ae5a5df5a1b21347ff96f6afc903cb  ./pod-isolation/cri-proxy.service
+4182b4b2d80f8bbc5ba29009d30b740c80669e281d83b03bcdb13a4cb565d62b  ./pod-isolation/nitro-sandbox-modules.conf
+12aaddd7e5bfc424872e7f40564a2b0e082b82f76cbeb46cb905881d104bf51c  ./pod-isolation/nitro-sandbox.toml
+99ab33b54dbc4f2776c9be48131ca249df88e397f484dd53901d004c26d2f913  ./pod-isolation/restart-with-cri-proxy.conf
+a5a83486f97804e26651c430bb78161ad7cf8fa57897db4324b4e7643476446f  ./set-kernel-arg

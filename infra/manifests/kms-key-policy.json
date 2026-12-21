@@ -1,0 +1,66 @@
+{
+  "_comment": [
+    "The attestation gate on the KMS key (shape of the AWS sample examples/confidential/_shared/kms-key-policy.json, MIT-0, with one change:",
+    "the PCR17 deny takes a LIST of measurements, so several approved pods (demo, business apps) can share one key).",
+    "lp/10-deploy.sh (step kms-key) creates the key with this policy WITHOUT the AttestedDecrypt* statements and with an all-zero PCR17 in the",
+    "deny, so the key denies every decrypt from the moment it exists. Steps policy / lp/biz/onboard.sh add one AttestedDecrypt<App> statement",
+    "per pod role + measurement and put the approved measurements into the deny list (read-modify-write, the two Denies stay).",
+    "KeyAdministration lists its actions: no kms:Decrypt, no kms:ReEncryptFrom (a key administrator could otherwise re-wrap under an ungated key).",
+    "Placeholders: <ACCOUNT_ID>, <POD_ROLE_ARN>, <EXPECTED_PCR17>."
+  ],
+  "Version": "2012-10-17",
+  "Id": "nitro-sandbox-attestation-gate",
+  "Statement": [
+    {
+      "Sid": "KeyAdministration",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::<ACCOUNT_ID>:root" },
+      "Action": [
+        "kms:CancelKeyDeletion", "kms:CreateAlias", "kms:DeleteAlias", "kms:DescribeKey", "kms:DisableKey", "kms:EnableKey",
+        "kms:GetKeyPolicy", "kms:GetKeyRotationStatus", "kms:ListAliases", "kms:ListGrants", "kms:ListKeyPolicies", "kms:ListResourceTags",
+        "kms:PutKeyPolicy", "kms:ScheduleKeyDeletion", "kms:TagResource", "kms:UntagResource", "kms:UpdateAlias"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "BuildTimeEncrypt",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::<ACCOUNT_ID>:root" },
+      "Action": "kms:Encrypt",
+      "Resource": "*"
+    },
+    {
+      "Sid": "AttestedDecryptDemo",
+      "Effect": "Allow",
+      "Principal": { "AWS": "<POD_ROLE_ARN>" },
+      "Action": "kms:Decrypt",
+      "Resource": "*",
+      "Condition": {
+        "StringEqualsIgnoreCase": {
+          "kms:RecipientAttestation:PCR17": "<EXPECTED_PCR17>",
+          "kms:RecipientAttestation:PCR8:ServiceName": "eks.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "DenyUnlessThePolicyMeasurementMatches",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [ "kms:Decrypt", "kms:ReEncryptFrom" ],
+      "Resource": "*",
+      "Condition": {
+        "StringNotEqualsIgnoreCase": { "kms:RecipientAttestation:PCR17": [ "<EXPECTED_PCR17>" ] }
+      }
+    },
+    {
+      "Sid": "DenyUnlessTheAttestationComesFromAnEKSSandbox",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [ "kms:Decrypt", "kms:ReEncryptFrom" ],
+      "Resource": "*",
+      "Condition": {
+        "StringNotEqualsIgnoreCase": { "kms:RecipientAttestation:PCR8:ServiceName": "eks.amazonaws.com" }
+      }
+    }
+  ]
+}

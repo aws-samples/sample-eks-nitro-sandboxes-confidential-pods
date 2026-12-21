@@ -1,0 +1,76 @@
+THREAT MODEL: release a secret only to an approved pod in a Nitro Sandbox on Amazon EKS, least-privilege deployment (sample)
+
+Scope: this sample code (infra/, lp/, tests/) and the way it is meant to be run. It is for non-production use and learning.
+Status: written by the authors for the security review; it is not a formal assessment.
+
+1. ASSETS
+  - The plaintext of the secrets that applications read (a demo secret in the sample, application secrets after onboarding).
+  - The KMS key (the attestation gate) and its key policy: the approved PCR17 list and the two explicit Deny statements.
+  - The node AMI, the demo and application images in ECR, the Firecracker archive that you download by hand, and the policies
+    <PREFIX>-ops, -ops-2, -ops-3 and <PREFIX>-boundary (they decide what the ops machine can do).
+
+2. WHO RUNS WHAT, WITH WHICH PRIVILEGES
+  - An administrator runs lp/admin/apply-policies.sh once (creates <PREFIX>-boundary, attached to no role, and the ops policies,
+    attached to an existing role of the ops machine) and lp/admin/cluster-prepare.sh (RuntimeClasses, namespaces, access entry).
+  - An operator runs the lp/ scripts on the ops machine, which has only the ops role. That role cannot call kms:Decrypt or
+    secretsmanager:GetSecretValue and cannot start SSM sessions; it changes only resources tagged Project=<PREFIX> in one Region; the
+    roles it creates (fixed name patterns) must carry the boundary. It administers the key policy (PutKeyPolicy), so it is a root of trust.
+  - The build host (EC2, no inbound access, driven through SSM) bakes the node AMI, runs genpolicy and builds images; its role is
+    capped by the boundary. Nodes run the baked AMI. The node (parent instance) is not trusted in confidential mode.
+  - Pods run in Nitro Sandboxes: first-level guests next to the node on the Nitro Hypervisor, not nested virtualization. Pod roles
+    (Pod Identity) have no identity policy; KMS decides with the attestation document (PCR17 and the PCR8 service name).
+
+3. INPUTS
+  - lp/lp.env (account, Region, cluster, subnets, instance types, node group labels and taints). Administrator and operator must use
+    the same values (they are written into the policies).
+  - Images in ECR (pinned by digest by the Cedar policy), pod specifications (trusted input), secret plaintext for onboard.sh.
+  - The Firecracker archive and its sha256 file (downloaded by you), the public Nitro Sandboxes bundle in the bucket amazon-eks
+    (read anonymously by the build host), the AWS install script (copies in infra/ami-overlay), the base image of the demo.
+
+4. WHAT THE SAMPLE WRITES OR CHANGES
+  - AWS resources tagged Project=<PREFIX>: IAM roles, a KMS key with alias and key policy, ECR repository, secrets (ciphertext only), a
+    build host with security group, an AMI and snapshots, a launch template, a managed node group, an EKS access entry, Pod Identity.
+  - Cluster objects: namespaces <PREFIX>-*, RuntimeClasses, service accounts and pods. Local files: .state/, lp/out/, lp/policy/rendered/.
+  - The deployment starts three demo pods (approved, changed, control); cleanup deletes only tagged resources.
+
+5. WHAT COULD GO WRONG (T1 to T14 and E1 to E3; evidence in docs/test-results.md)
+  T1  Root of the node is compromised: cannot read guest memory or forge attestation; can do DoS, take pod credentials, see logs.
+  T2  Ops credentials are stolen: no Decrypt and no GetSecretValue; can change the key policy (T6).
+  T3  Image or pod specification changed: PCR17 changes, KMS refuses with an explicit Deny.
+  T4  Same pod role without attestation (the node holds the credentials): can read the ciphertext, Decrypt is refused.
+  T5  A person with kubectl rights writes a pod specification: NOT prevented by this sample (RBAC and admission are yours); a changed
+      specification gets no key, a copy of the approved one gets it.
+  T6  Someone with kms:PutKeyPolicy approves a bad PCR17 or removes the Deny statements: NOT prevented; detected by lp/kp-verify.jq.
+  T7  Replay of an attestation document: valid 300 seconds, no nonce; the key policy and the pod role are the gate.
+  T8  An approved image is malicious: it is isolated from the node, but it handles the secret (non-goal).
+  T9  Plaintext written to EBS or EFS: the node can read it. T10 Plaintext in logs: the node can read it while logs are allowed.
+  T11 The node takes Pod Identity credentials: zero identity policies, so only the ciphertext can be read.
+  T12 The build host is compromised: the PCR17 of a malicious specification can be predicted and approved. RESIDUAL.
+  T13 The ciphertext in Secrets Manager is replaced or rolled back (kms:Encrypt needs no attestation): NOT prevented.
+  T14 Time, DNS or Region metadata is forged by the node: do not decide on them; KMS uses the key ARN.
+  E1  Ops gives itself more permissions: roles need the boundary, which cannot be changed or removed (explicit Deny); pod roles get
+      no identity policy (explicit Deny); AttachRolePolicy is limited to given policies, PassRole to given roles and services.
+  E2  Ops uses a foreign resource or a name collision: changes need the tag Project=<PREFIX> and a name pattern; tagging is limited.
+  E3  Ops creates a pod role that trusts any principal: NOT prevented; capped by the boundary and without identity policy.
+  Trust assumptions that this sample cannot enforce:
+  - The ops role, the administrator and whoever can write pod specifications decide what is approved; a second person for key policy
+    changes, an SCP and alarms on PutKeyPolicy are recommended but not built in.
+  - Freshness of an attestation is not a gate; the AMI is not bit-for-bit reproducible; an AMI rolling and a new bundle were not tested.
+  - The defaults of the sandbox rate limits are AWS defaults; measure your own load. Not tested: other Regions, IPv6, EBS and EFS.
+
+6. OUT OF SCOPE
+  - Production hardening, high availability, multi-cluster, multi-Region or multi-account use, SLAs, admission control for pod
+    specifications, key policy approval workflows, GPUs, image encryption and signature verification, protection of the secret after the
+    application got it, denial of service, and the correctness of the application code.
+
+7. STATIC ANALYSIS NOTES (Bandit 1.8.6 and Semgrep 1.136.0 with the registry set p/default, run locally on the repository tree)
+  Run on the repository tree: no hard-coded credential, no private key, no AWS key pattern. The python files are the demo application in
+  infra/demo/, a test stub and lp/admin/policy-selftest.py (which calls iam:SimulateCustomPolicy through boto3 and starts no process).
+  Semgrep (p/default) reports no finding on this repository; it parses shell only in part, so for the bash scripts it says little.
+  shellcheck at warning level reports nothing, and git-secrets is clean.
+  Semgrep crypto-mode-without-authentication (AES-CBC), infra/demo/attested_recipient.py: the demo decrypts the KMS reply for a recipient.
+  KMS returns a CMS envelope whose content is AES-256-CBC and whose key is wrapped with the ephemeral RSA key of the attestation document;
+  the format is fixed by KMS, so the demo has to read it that way. The envelope arrives in the response of the same TLS call to KMS, and
+  the private key exists only for the life of that decrypt.
+  ACAT External3PDownload (informational), infra/remote/fc-curl-wrapper.sh and tests/lp-firecracker-selftest.sh: the wrapper names the
+  GitHub download URLs of the AWS isolation script in order to refuse them and serve a local file; nothing is downloaded from there.

@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+"""tests/stub/aws - a small FAKE of the aws CLI for the offline self-tests (lp-deploy, lp-biz, lp-cleanup). It keeps a world in the JSON file
+$LP_WORLD (created on first use), answers exactly the calls the lp scripts make, applies --query with jmespath and prints --output text/json
+like the real CLI. A call it does not know fails loudly (exit 255, 'stub: unsupported'), so a test fails when a script starts to make a new call.
+  LP_FAIL="<svc> <op>[=Code]"   make that call fail with an error code (default AccessDenied), e.g. LP_FAIL="eks create-nodegroup=InvalidParameterException"
+  every call is appended to $LP_WORLD.calls (one line: svc op args)."""
+import sys, os, json, re, hashlib, base64, time
+try:
+    import jmespath
+except ImportError:
+    sys.stderr.write('stub: python module jmespath is missing\n'); sys.exit(255)
+WF = os.environ['LP_WORLD']
+A = '123456789012'; R = 'ap-northeast-1'
+world = json.load(open(WF)) if os.path.exists(WF) else {}
+def save(): json.dump(world, open(WF, 'w'))
+def d(k): return world.setdefault(k, {})
+argv = sys.argv[1:]
+open(WF + '.calls', 'a').write(' '.join(argv) + '\n')
+class Err(Exception):
+    def __init__(s, code, msg=''): s.code, s.msg = code, msg
+BOOL = {'--force', '--no-sign-request', '--set-as-default', '--no-paginate', '--force-delete-without-recovery', '--enclave-options'}
+glob = {}
+opts = {}
+pos = []
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a.startswith('--'):
+        vals = []
+        j = i + 1
+        while j < len(argv) and not argv[j].startswith('--'):
+            vals.append(argv[j]); j += 1
+        if a in ('--query', '--output', '--region', '--cli-connect-timeout', '--cli-read-timeout', '--profile'): glob[a] = vals[0] if vals else ''
+        else: opts[a[2:]] = vals
+        i = j
+    else:
+        pos.append(a); i += 1
+svc, op = pos[0], pos[1]
+def o(name, default=None):
+    v = opts.get(name)
+    return v[0] if v else default
+def tagdict(vals):   # Key=a,Value=b / TagKey=.. / a=b,c=d / {Key=..,Value=..}
+    t = {}
+    for v in vals or []:
+        v = v.strip('[]{}')
+        m = re.findall(r'(?:Key|TagKey)=([^,}]*),(?:Value|TagValue)=([^,}]*)', v)
+        if m:
+            for k, x in m: t[k] = x
+        else:
+            for kv in v.split(','):
+                if '=' in kv: k, x = kv.split('=', 1); t[k] = x
+    return t
+def tagspec(vals):
+    out = {}
+    for v in vals or []:
+        m = re.match(r'ResourceType=([^,]*),Tags=\[(.*)\]', v)
+        if m: out[m.group(1)] = tagdict(re.findall(r'\{[^}]*\}', m.group(2)))
+    return out
+def tl(t): return [{'Key': k, 'Value': v, 'TagKey': k, 'TagValue': v} for k, v in t.items()]
+def fail_injected():
+    f = os.environ.get('LP_FAIL', '')
+    for item in f.split(';'):
+        if not item: continue
+        name, _, code = item.partition('=')
+        if name.strip() == f'{svc} {op}': raise Err(code or 'AccessDenied', 'injected')
+def new_id(prefix, n=17): return prefix + hashlib.sha256((prefix + str(time.time()) + str(len(open(WF + ".calls").read()))).encode()).hexdigest()[:n]
+def role_arn(n): return f'arn:aws:iam::{A}:role/{n}'
+
+H = {}
+def h(s, p):
+    def deco(f): H[(s, p)] = f; return f
+    return deco
+
+# ---------------------------------------------------------------- sts / ssm
+@h('sts', 'get-caller-identity')
+def _(): return {'Account': A, 'Arn': f'arn:aws:sts::{A}:assumed-role/ops-role/i-0ops'}
+@h('ssm', 'get-parameter')
+def _():
+    n = o('name')
+    return {'Parameter': {'Value': 'ami-0base00000000001' if n.endswith('image_id') else '1.36.5-20261031'}}
+@h('ssm', 'describe-instance-information')
+def _():
+    ids = ' '.join(opts.get('filters', []))
+    for iid, ins in d('instances').items():
+        if iid in ids and ins['State']['Name'] == 'running' and not world.get('ssm_offline'):
+            return {'InstanceInformationList': [{'PingStatus': 'Online'}]}
+    return {'InstanceInformationList': []}
+# ---------------------------------------------------------------- eks
+CL = os.environ.get('LP_CLUSTER', 'testclu')
+@h('eks', 'describe-cluster')
+def _():
+    if o('name') != CL: raise Err('ResourceNotFoundException')
+    return {'cluster': {'version': '1.36', 'status': 'ACTIVE', 'endpoint': 'https://X.gr7.ap-northeast-1.eks.amazonaws.com', 'certificateAuthority': {'data': 'Q0E='},
+            'roleArn': role_arn('clu-role'), 'accessConfig': {'authenticationMode': 'API'}, 'kubernetesNetworkConfig': {'serviceIpv4Cidr': '198.51.100.0/24'},
+            'resourcesVpcConfig': {'vpcId': 'vpc-0aaaaaa', 'clusterSecurityGroupId': 'sg-0cccccc'}}}
+@h('eks', 'update-kubeconfig')
+def _():
+    open(o('kubeconfig'), 'w').write('apiVersion: v1\nkind: Config\n'); return {}
+@h('eks', 'describe-nodegroup')
+def _():
+    n = d('nodegroups').get(o('nodegroup-name'))
+    if not n: raise Err('ResourceNotFoundException')
+    return {'nodegroup': n}
+@h('eks', 'create-nodegroup')
+def _():
+    lt = opts['launch-template'][0]; m = re.match(r'id=([^,]*),version=(\d+)', lt)
+    labels = tagdict(opts.get('labels')) if 'labels' in opts else {}
+    d('nodegroups')[o('nodegroup-name')] = {'status': 'ACTIVE', 'labels': labels, 'taints': json.loads(o('taints', '[]')),
+        'launchTemplate': {'id': m.group(1), 'version': m.group(2)}, 'amiType': 'CUSTOM', 'scalingConfig': {'desiredSize': 1, 'minSize': 0, 'maxSize': 2}, 'tags': tagdict(opts.get('tags')), 'health': {'issues': []}}
+    return {'nodegroup': {'nodegroupArn': 'arn:aws:eks:x'}}
+@h('eks', 'update-nodegroup-version')
+def _():
+    m = re.match(r'id=([^,]*),version=(\d+)', o('launch-template')); d('nodegroups')[o('nodegroup-name')]['launchTemplate'] = {'id': m.group(1), 'version': m.group(2)}; return {'update': {'id': 'u-1'}}
+@h('eks', 'update-nodegroup-config')
+def _(): return {'update': {'id': 'u-2'}}
+@h('eks', 'wait')
+def _(): return {}
+@h('eks', 'describe-access-entry')
+def _():
+    e = d('access_entries').get(o('principal-arn'))
+    if not e: raise Err('ResourceNotFoundException')
+    return {'accessEntry': e}
+@h('eks', 'create-access-entry')
+def _(): d('access_entries')[o('principal-arn')] = {'type': o('type'), 'tags': tagdict(opts.get('tags'))}; return {}
+@h('eks', 'list-pod-identity-associations')
+def _():
+    return {'associations': [{'associationId': k, 'namespace': v['ns'], 'serviceAccount': v['sa']} for k, v in d('assocs').items() if v['ns'] == o('namespace', v['ns']) and v['sa'] == o('service-account', v['sa'])]}
+@h('eks', 'create-pod-identity-association')
+def _():
+    k = 'a-' + hashlib.md5((o('namespace') + o('service-account')).encode()).hexdigest()[:12]
+    d('assocs')[k] = {'ns': o('namespace'), 'sa': o('service-account'), 'roleArn': o('role-arn'), 'tags': tagdict(opts.get('tags'))}
+    return {'association': {'associationId': k}}
+@h('eks', 'describe-pod-identity-association')
+def _():
+    a = d('assocs').get(o('association-id'))
+    if not a: raise Err('ResourceNotFoundException')
+    return {'association': a}
+# ---------------------------------------------------------------- ecr
+def repo_or_die(n):
+    r = d('repos').get(n)
+    if not r: raise Err('RepositoryNotFoundException')
+    return r
+@h('ecr', 'describe-repositories')
+def _():
+    return {'repositories': [{'repositoryName': n, 'repositoryArn': f'arn:aws:ecr:{R}:{A}:repository/{n}'} for n in [repo_or_die(x) and x for x in opts['repository-names']]]}
+@h('ecr', 'create-repository')
+def _(): d('repos')[o('repository-name')] = {'tags': tagdict(opts.get('tags')), 'images': {}, 'blobs': []}; return {'repository': {'repositoryUri': 'x'}}
+@h('ecr', 'list-tags-for-resource')
+def _():
+    r = repo_or_die(o('resource-arn').rsplit('/', 1)[1]); return {'tags': tl(r['tags'])}
+@h('ecr', 'batch-get-image')
+def _():
+    r = repo_or_die(o('repository-name')); tag = o('image-ids').split('=', 1)[1]
+    im = r['images'].get(tag)
+    return {'images': [{'imageManifest': json.dumps(im['manifest'])}] if im else [], 'failures': []}
+@h('ecr', 'describe-images')
+def _():
+    r = repo_or_die(o('repository-name')); k, v = o('image-ids').split('=', 1)
+    for tag, im in r['images'].items():
+        if (k == 'imageTag' and tag == v) or (k == 'imageDigest' and im['digest'] == v): return {'imageDetails': [{'imageDigest': im['digest'], 'imageTags': [tag]}]}
+    raise Err('ImageNotFoundException')
+@h('ecr', 'batch-check-layer-availability')
+def _():
+    r = repo_or_die(o('repository-name')); dg = o('layer-digests')
+    return {'layers': [{'layerDigest': dg, 'layerAvailability': 'AVAILABLE' if dg in r['blobs'] else 'UNAVAILABLE'}]}
+@h('ecr', 'initiate-layer-upload')
+def _(): return {'uploadId': 'u1', 'partSize': 10485760}
+@h('ecr', 'upload-layer-part')
+def _(): return {'lastByteReceived': int(o('part-last-byte'))}
+@h('ecr', 'complete-layer-upload')
+def _(): repo_or_die(o('repository-name'))['blobs'].append(o('layer-digests')); return {'layerDigest': o('layer-digests')}
+@h('ecr', 'put-image')
+def _():
+    r = repo_or_die(o('repository-name')); tag = o('image-tag'); m = json.loads(open(o('image-manifest').replace('file://', '')).read())
+    if tag in r['images']: raise Err('ImageAlreadyExistsException')
+    r['images'][tag] = {'manifest': m, 'digest': 'sha256:' + hashlib.sha256(json.dumps(m).encode()).hexdigest()}
+    return {'image': {'imageId': {'imageDigest': r['images'][tag]['digest']}}}
+# ---------------------------------------------------------------- iam
+def role_or_die(n):
+    r = d('roles').get(n)
+    if not r: raise Err('NoSuchEntity', f'The role with name {n} cannot be found.')
+    return r
+@h('iam', 'get-role')
+def _():
+    n = o('role-name'); r = role_or_die(n)
+    role = {'RoleName': n, 'Arn': role_arn(n), 'RoleId': 'AROA' + hashlib.md5(n.encode()).hexdigest()[:17].upper(), 'AssumeRolePolicyDocument': r['trust']}
+    if r.get('boundary'): role['PermissionsBoundary'] = {'PermissionsBoundaryArn': r['boundary']}
+    return {'Role': role}
+@h('iam', 'create-role')
+def _():
+    n = o('role-name')
+    if n in d('roles'): raise Err('EntityAlreadyExists')
+    d('roles')[n] = {'trust': json.loads(o('assume-role-policy-document')), 'boundary': o('permissions-boundary'), 'tags': tagdict(opts.get('tags')), 'inline': {}, 'attached': []}
+    return {'Role': {'Arn': role_arn(n)}}
+@h('iam', 'list-role-tags')
+def _(): return {'Tags': tl(role_or_die(o('role-name'))['tags'])}
+@h('iam', 'get-role-policy')
+def _():
+    r = role_or_die(o('role-name')); p = r['inline'].get(o('policy-name'))
+    if p is None: raise Err('NoSuchEntity')
+    return {'PolicyDocument': p}
+@h('iam', 'put-role-policy')
+def _(): role_or_die(o('role-name'))['inline'][o('policy-name')] = json.loads(open(o('policy-document').replace('file://', '')).read()); return {}
+@h('iam', 'list-role-policies')
+def _(): return {'PolicyNames': list(role_or_die(o('role-name'))['inline'])}
+@h('iam', 'list-attached-role-policies')
+def _(): return {'AttachedPolicies': [{'PolicyArn': p, 'PolicyName': p.rsplit('/', 1)[1]} for p in role_or_die(o('role-name'))['attached']]}
+@h('iam', 'attach-role-policy')
+def _(): role_or_die(o('role-name'))['attached'].append(o('policy-arn')); return {}
+@h('iam', 'update-assume-role-policy')
+def _(): role_or_die(o('role-name'))['trust'] = json.loads(o('policy-document')); return {}
+@h('iam', 'get-instance-profile')
+def _():
+    p = d('profiles').get(o('instance-profile-name'))
+    if not p: raise Err('NoSuchEntity')
+    return {'InstanceProfile': {'InstanceProfileName': o('instance-profile-name'), 'Roles': [{'RoleName': r} for r in p['roles']]}}
+@h('iam', 'create-instance-profile')
+def _(): d('profiles')[o('instance-profile-name')] = {'roles': [], 'tags': tagdict(opts.get('tags'))}; return {}
+@h('iam', 'add-role-to-instance-profile')
+def _(): d('profiles')[o('instance-profile-name')]['roles'].append(o('role-name')); return {}
+@h('iam', 'list-instance-profile-tags')
+def _(): return {'Tags': tl(d('profiles')[o('instance-profile-name')]['tags'])}
+# ---------------------------------------------------------------- ec2
+def filt(vals):
+    f = {}
+    for v in vals or []:
+        m = re.match(r'Name=([^,]*),Values=(.*)', v)
+        if m: f[m.group(1)] = m.group(2).split(',')
+    return f
+@h('ec2', 'describe-instances')
+def _():
+    f = filt(opts.get('filters')); ids = opts.get('instance-ids'); res = []
+    for iid, ins in d('instances').items():
+        if ids and iid not in ids: continue
+        if 'tag:Name' in f and ins['tags'].get('Name') not in f['tag:Name']: continue
+        if 'tag:Project' in f and ins['tags'].get('Project') not in f['tag:Project']: continue
+        if 'instance-state-name' in f and ins['State']['Name'] not in f['instance-state-name'] and not ids: continue
+        res.append({'Instances': [dict(ins, InstanceId=iid)]})
+    if ids and not res: raise Err('InvalidInstanceID.NotFound')
+    return {'Reservations': res}
+@h('ec2', 'run-instances')
+def _():
+    iid = new_id('i-0'); ts = tagspec(opts.get('tag-specifications'))
+    d('instances')[iid] = {'State': {'Name': 'running'}, 'tags': ts.get('instance', {}), 'ImageId': o('image-id')}; return {'Instances': [{'InstanceId': iid}]}
+@h('ec2', 'start-instances')
+def _(): d('instances')[o('instance-ids')]['State']['Name'] = 'running'; return {}
+@h('ec2', 'stop-instances')
+def _(): d('instances')[o('instance-ids')]['State']['Name'] = 'stopped'; return {}
+@h('ec2', 'wait')
+def _(): return {}
+@h('ec2', 'describe-security-groups')
+def _():
+    f = filt(opts.get('filters')); n = f.get('group-name', [None])[0]
+    return {'SecurityGroups': [{'GroupId': g} for g, v in d('sgs').items() if v['name'] == n]}
+@h('ec2', 'create-security-group')
+def _(): g = new_id('sg-0'); d('sgs')[g] = {'name': o('group-name'), 'tags': tagspec(opts.get('tag-specifications')).get('security-group', {})}; return {'GroupId': g}
+@h('ec2', 'describe-tags')
+def _():
+    rid = filt(opts.get('filters'))['resource-id'][0]
+    for k in ('sgs', 'instances', 'launch_templates', 'images'):
+        if rid in d(k): return {'Tags': [{'Value': d(k)[rid]['tags'].get('Project')}] if 'Project' in d(k)[rid]['tags'] else []}
+    return {'Tags': []}
+@h('ec2', 'describe-images')
+def _():
+    ids = opts.get('image-ids'); f = filt(opts.get('filters')); out = []
+    for iid, im in d('images').items():
+        if ids and iid not in ids: continue
+        if 'tag:Project' in f and im['tags'].get('Project') not in f['tag:Project']: continue
+        if 'tag:SbxFirecracker' in f and im['tags'].get('SbxFirecracker') not in f['tag:SbxFirecracker']: continue
+        if 'state' in f and im['State'] not in f['state']: continue
+        out.append(dict(im, ImageId=iid, Tags=tl(im['tags'])))
+    if ids and not out: raise Err('InvalidAMIID.NotFound')
+    return {'Images': out}
+@h('ec2', 'create-image')
+def _():
+    iid = new_id('ami-0'); ts = tagspec(opts.get('tag-specifications'))
+    d('images')[iid] = {'State': 'available', 'tags': ts.get('image', {}), 'CreationDate': '2026-11-10T00:00:00Z', 'Name': o('name')}; return {'ImageId': iid}
+@h('ec2', 'describe-launch-templates')
+def _():
+    n = o('launch-template-names'); ids = o('launch-template-ids'); out = []
+    for k, v in d('launch_templates').items():
+        if (n and v['name'] == n) or (ids and k == ids): out.append({'LaunchTemplateId': k, 'LaunchTemplateName': v['name'], 'LatestVersionNumber': len(v['versions'])})
+    if n and not out: raise Err('InvalidLaunchTemplateName.NotFoundException')
+    return {'LaunchTemplates': out}
+@h('ec2', 'create-launch-template')
+def _():
+    k = new_id('lt-0'); d('launch_templates')[k] = {'name': o('launch-template-name'), 'versions': [json.loads(open(o('launch-template-data').replace('file://', '')).read())],
+        'tags': tagspec(opts.get('tag-specifications')).get('launch-template', {})}; return {'LaunchTemplate': {'LaunchTemplateId': k}}
+@h('ec2', 'create-launch-template-version')
+def _():
+    lt = d('launch_templates')[o('launch-template-id')]; lt['versions'].append(json.loads(open(o('launch-template-data').replace('file://', '')).read())); return {'LaunchTemplateVersion': {'VersionNumber': len(lt['versions'])}}
+@h('ec2', 'describe-launch-template-versions')
+def _():
+    lt = d('launch_templates')[o('launch-template-id')]; v = int(o('versions')); return {'LaunchTemplateVersions': [{'LaunchTemplateData': lt['versions'][v - 1]}]}
+# ---------------------------------------------------------------- kms
+def key_by(idv):
+    if idv.startswith('alias/'):
+        k = d('aliases').get(idv)
+        if not k: raise Err('NotFoundException', 'Alias not found')
+        idv = k
+    k = d('keys').get(idv.rsplit('/', 1)[-1])
+    if not k: raise Err('NotFoundException')
+    return idv.rsplit('/', 1)[-1], k
+@h('kms', 'describe-key')
+def _():
+    kid, k = key_by(o('key-id')); return {'KeyMetadata': {'KeyId': kid, 'Arn': f'arn:aws:kms:{R}:{A}:key/{kid}', 'KeyState': k['state']}}
+@h('kms', 'create-key')
+def _():
+    kid = '{}-{}-{}-{}-{}'.format(*[hashlib.md5((str(time.time()) + str(i)).encode()).hexdigest()[:n] for i, n in enumerate((8, 4, 4, 4, 12))])
+    d('keys')[kid] = {'state': 'Enabled', 'tags': tagdict(opts.get('tags')), 'policy': json.loads(open(o('policy').replace('file://', '')).read())}
+    return {'KeyMetadata': {'KeyId': kid, 'Arn': f'arn:aws:kms:{R}:{A}:key/{kid}'}}
+@h('kms', 'create-alias')
+def _(): d('aliases')[o('alias-name')] = o('target-key-id'); return {}
+@h('kms', 'list-resource-tags')
+def _(): return {'Tags': tl(key_by(o('key-id'))[1]['tags'])}
+@h('kms', 'get-key-policy')
+def _(): return {'Policy': json.dumps(key_by(o('key-id'))[1]['policy'])}
+@h('kms', 'put-key-policy')
+def _(): key_by(o('key-id'))[1]['policy'] = json.loads(open(o('policy').replace('file://', '')).read()); return {}
+@h('kms', 'encrypt')
+def _():
+    open(WF + '.plain', 'a').write(open(o('plaintext').replace('fileb://', '')).read() + '\n')   # so a test can look for it in the logs
+    return {'CiphertextBlob': base64.b64encode(b'CT' + os.urandom(16)).decode()}
+# ---------------------------------------------------------------- secrets manager
+@h('secretsmanager', 'describe-secret')
+def _():
+    s = d('secrets').get(o('secret-id'))
+    if not s: raise Err('ResourceNotFoundException')
+    return {'ARN': f'arn:aws:secretsmanager:{R}:{A}:secret:{o("secret-id")}-AbCdEf', 'Name': o('secret-id'), 'Description': s['desc'], 'Tags': tl(s['tags'])}
+@h('secretsmanager', 'create-secret')
+def _(): d('secrets')[o('name')] = {'desc': o('description', ''), 'tags': tagdict(opts.get('tags')), 'value': o('secret-string'), 'policy': None}; return {'ARN': 'x'}
+@h('secretsmanager', 'put-secret-value')
+def _(): d('secrets')[o('secret-id')]['value'] = o('secret-string'); return {}
+@h('secretsmanager', 'update-secret')
+def _(): d('secrets')[o('secret-id')]['desc'] = o('description'); return {}
+@h('secretsmanager', 'put-resource-policy')
+def _():
+    v = o('resource-policy'); d('secrets')[o('secret-id')]['policy'] = open(v[7:]).read() if v.startswith('file://') else v; return {}
+@h('secretsmanager', 'get-resource-policy')
+def _():
+    s = d('secrets').get(o('secret-id'))
+    if not s: raise Err('ResourceNotFoundException')
+    return {'ResourcePolicy': s['policy']}
+
+# ---------------------------------------------------------------- main
+def fmt_text(v):
+    if v is None: return 'None'
+    if isinstance(v, bool): return str(v).lower()
+    if isinstance(v, (str, int, float)): return str(v)
+    if isinstance(v, list):
+        if all(not isinstance(x, (list, dict)) for x in v): return '\t'.join(fmt_text(x) for x in v)
+        return '\n'.join(fmt_text(x) if not isinstance(x, list) else '\t'.join(fmt_text(y) for y in x) for x in v)
+    if isinstance(v, dict): return '\t'.join(fmt_text(x) for x in v.values())
+try:
+    fail_injected()
+    fn = H.get((svc, op))
+    if not fn: sys.stderr.write(f'stub: unsupported call: {svc} {op}\n'); sys.exit(255)
+    resp = fn()
+    save()
+    q = glob.get('--query')
+    if q: resp = jmespath.search(q, resp)
+    if glob.get('--output') == 'text': print(fmt_text(resp))
+    elif resp is not None: print(json.dumps(resp, indent=2))
+except Err as e:
+    sys.stderr.write(f'\nAn error occurred ({e.code}) when calling the {"".join(p.capitalize() for p in op.split("-"))} operation: {e.msg or e.code}\n'); sys.exit(254)
